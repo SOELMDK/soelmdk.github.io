@@ -186,6 +186,23 @@
   .checkbox-label { display: inline-flex; align-items: center; gap: 6px; font-size: 13.5px; color: var(--muted); cursor: pointer; }
   .checkbox-label input { cursor: pointer; }
 
+  .search-input {
+    font: inherit; font-size: 14px; padding: 8px 12px; min-width: 280px;
+    border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); color: var(--ink);
+  }
+  .vendor-group { border-bottom: 1px solid var(--border); }
+  .vendor-group > summary {
+    display: flex; align-items: center; gap: 10px; cursor: pointer; list-style: none;
+    padding: 11px 20px; font-weight: 500; font-size: 14px;
+  }
+  .vendor-group > summary::-webkit-details-marker { display: none; }
+  .vendor-group > summary::before { content: "\203A"; color: var(--muted); transition: transform .15s ease; }
+  .vendor-group[open] > summary::before { transform: rotate(90deg); }
+  .vendor-group > summary:hover { background: var(--purple-pale); }
+  .vendor-count { color: var(--muted); font-size: 12px; font-weight: 400; }
+  .vendor-group table { background: var(--bg); }
+  .vendor-group td:first-child, .vendor-group th:first-child { padding-left: 38px; }
+
   @media (max-width: 640px) {
     header { padding: 14px 16px; flex-wrap: wrap; }
     main { padding: 16px; }
@@ -216,6 +233,7 @@
     <div class="tabs" role="tablist" aria-label="Report sections">
       <button type="button" class="tab-btn" role="tab" id="tabBtnCompliance" aria-selected="true" aria-controls="tabPanelCompliance">Patch Compliance</button>
       <button type="button" class="tab-btn" role="tab" id="tabBtnApplications" aria-selected="false" aria-controls="tabPanelApplications">Applications</button>
+      <button type="button" class="tab-btn" role="tab" id="tabBtnCatalog" aria-selected="false" aria-controls="tabPanelCatalog">Patch My PC Catalog</button>
     </div>
 
     <div id="tabPanelCompliance" class="tab-panel active" role="tabpanel" aria-labelledby="tabBtnCompliance">
@@ -247,6 +265,19 @@
         </div>
         <div class="status-line" id="appsStatus" role="status" aria-live="polite"></div>
         <div id="appsResult"></div>
+      </div>
+    </div>
+
+    <div id="tabPanelCatalog" class="tab-panel" role="tabpanel" aria-labelledby="tabBtnCatalog" hidden>
+      <div class="card">
+        <h2>Patch My PC Catalog</h2>
+        <div class="toolbar">
+          <input type="search" id="catalogSearch" class="search-input" placeholder="Filter by application or publisher…" aria-label="Filter catalog by application or publisher" />
+          <button id="catalogExpandBtn" type="button">Expand all</button>
+          <span class="muted">Every application Patch My PC supports, with the latest version in its catalog, grouped by publisher.</span>
+        </div>
+        <div class="status-line" id="catalogStatus" role="status" aria-live="polite"></div>
+        <div id="catalogResult"></div>
       </div>
     </div>
   </div>
@@ -377,8 +408,10 @@ async function getToken(scopes = SCOPES) {
   } catch (err) {
     // Silent acquisition failed (e.g. consent/interaction required) —
     // fall back to a full-page redirect for consistency with sign-in.
+    // The page navigates away, so throw rather than let the caller send a
+    // request with "Bearer null".
     await msalInstance.acquireTokenRedirect(request);
-    return null;
+    throw new Error("Sign-in required — redirecting to Microsoft sign-in...");
   }
 }
 
@@ -430,16 +463,12 @@ async function graphGetAll(url, scopes = SCOPES) {
        matches if its `include` pattern matches and none of its
        `excludes` patterns match.
      - PatchMyPC.xml (Patch My PC's SCUP/WSUS-style catalog export) is
-       used only to find each product's "latest version": its package
-       <sdp:Title> text (e.g. "Microsoft OneDrive 26.113.0614.0004 (x64)")
-       is parsed into a name + version, and the highest version seen for
-       a matching WSUS package name becomes the product's latestVersion.
-       Because SQLSearchInclude often targets the real installed-app
-       DisplayName text (which can differ from the WSUS title's naming),
-       a fallback pass also matches by the product's own `name` field
-       (stripped of its trailing "(...)" arch suffix) against WSUS titles
-       parsed the same way, to recover version info for products the
-       Include-pattern pass misses (mainly architecture-split products).
+       used only to find each product's "latest version": each product's
+       <Include>/<Exclude> LIKE patterns in supportedproducts.xml match
+       Patch My PC's own package <sdp:Title> text (e.g. "Google Chrome%x64%"
+       matches "Google Chrome 153.0.8010.53 (x64)"); the highest version
+       among matching packages becomes latestVersion, and that same
+       package's CreationDate becomes releaseDate.
    Re-run `Util\build-patchmypc-catalog.ps1` (writes straight into
    docs/patchmypc-catalog.json) and commit/push the result whenever either
    source is updated — this JSON is a build artifact, not a live parse of
@@ -469,6 +498,10 @@ async function loadCatalog() {
   return patchMyPcCatalog;
 }
 
+function isKnownVersion(version) {
+  return Boolean(version) && version !== "unknown" && version !== "–";
+}
+
 // Compares a detected install's version against a product's known latest
 // version, treating "–" (no parseable latest version) and "unknown"
 // (Graph reported no version) as "cannot determine compliance" rather than
@@ -476,10 +509,24 @@ async function loadCatalog() {
 // equal to or greater than the latest catalog version, because real-world
 // app versions may be reported with trailing zero segments (e.g. "26.03"
 // vs "26.03.00.0") or different padding.
-function isVersionUpToDate(version, latestVersion) {
-  if (!latestVersion || latestVersion === "–") return false;
-  if (!version || version === "unknown") return false;
-  return compareVersions(version.trim(), latestVersion.trim()) >= 0;
+// Single source of truth for one install's compliance verdict, used by the
+// row status, the tiles and every version chip/badge so they can't disagree:
+// "ok" (at or above latest), "warn" (below latest), or "unknown" (either the
+// installed or the latest version is missing, so no verdict is possible).
+function versionState(version, latestVersion) {
+  if (!isKnownVersion(version) || !isKnownVersion(latestVersion)) return "unknown";
+  return compareVersions(version.trim(), latestVersion.trim()) >= 0 ? "ok" : "warn";
+}
+
+// Splits a dotted version into numeric segments. Non-numeric segments
+// (e.g. "2a") become 0 — same as ConvertTo-CompareParts in
+// Util/build-patchmypc-catalog.ps1 — instead of NaN, which would make
+// every comparison false.
+function versionParts(version) {
+  return String(version).trim().split(".").map((s) => {
+    const n = Number(s);
+    return Number.isFinite(n) ? n : 0;
+  });
 }
 
 // Compares two dotted version strings numerically (not lexically), e.g.
@@ -487,8 +534,8 @@ function isVersionUpToDate(version, latestVersion) {
 function compareVersions(a, b) {
   if (!a) return b ? -1 : 0;
   if (!b) return 1;
-  const pa = a.split(".").map(Number);
-  const pb = b.split(".").map(Number);
+  const pa = versionParts(a);
+  const pb = versionParts(b);
   for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
     const diff = (pa[i] || 0) - (pb[i] || 0);
     if (diff !== 0) return diff;
@@ -518,9 +565,9 @@ function normalizeAppNameForMatching(value) {
 // hyphens, or spacing variants for the same product (for example,
 // "Microsoft.OneDriveSync" vs. "Microsoft OneDrive") so we test both the
 // raw name and a normalized version where punctuation is collapsed to spaces.
-function matchesCatalogProduct(appName, product) {
-  if (!appName) return false;
-
+// Candidates are built once per app name by appNameCandidates(), not once
+// per catalog product.
+function appNameCandidates(appName) {
   const raw = String(appName).trim();
   const normalized = normalizeAppNameForMatching(raw);
   const candidates = new Set([raw, normalized]);
@@ -528,7 +575,10 @@ function matchesCatalogProduct(appName, product) {
   if (raw !== normalized) {
     candidates.add(raw.replace(/[._-]+/g, " ").replace(/\s+/g, " "));
   }
+  return candidates;
+}
 
+function matchesCatalogProduct(candidates, product) {
   for (const candidate of candidates) {
     if (product._includeRx.test(candidate)) {
       const excluded = product._excludeRxs.some((rx) => rx.test(candidate));
@@ -539,13 +589,41 @@ function matchesCatalogProduct(appName, product) {
   return false;
 }
 
-// Finds the first catalog product whose include/exclude patterns match.
-function matchCatalogProduct(appName, catalog) {
-  if (!appName) return null;
-  for (const product of catalog) {
-    if (matchesCatalogProduct(appName, product)) return product;
+// Finds every catalog product whose include/exclude patterns match. Several
+// products can share identical patterns (e.g. Amazon Corretto 11/17/21/25
+// all match an installed "Amazon Corretto (x64)"), so the caller must pick
+// among them by version — see pickProductForVersion().
+function matchCatalogProducts(appName, catalog) {
+  if (!appName) return [];
+  const candidates = appNameCandidates(appName);
+  return catalog.filter((product) => matchesCatalogProduct(candidates, product));
+}
+
+// Picks which of several pattern-matching products an installed version
+// belongs to, so e.g. Corretto 21.0.5 is compared against Corretto 21's
+// latest version rather than whichever Corretto product is listed first:
+//   1. Prefer products whose latestVersion has the same major segment.
+//   2. Within those, take the closest latestVersion at or above the
+//      installed version (its upgrade target); if the install is newer
+//      than all of them, take the highest.
+// Falls back to the first match when the installed version is unknown or
+// no candidate has a latestVersion.
+function pickProductForVersion(candidates, version) {
+  if (candidates.length <= 1) return candidates[0] || null;
+  const versioned = candidates.filter((p) => p.latestVersion);
+  if (versioned.length === 0 || !isKnownVersion(version)) return candidates[0];
+
+  const major = versionParts(version)[0];
+  const sameMajor = versioned.filter((p) => versionParts(p.latestVersion)[0] === major);
+  const pool = sameMajor.length > 0 ? sameMajor : versioned;
+
+  let best = null;
+  for (const p of pool) {
+    if (compareVersions(p.latestVersion, version) < 0) continue;
+    if (!best || compareVersions(p.latestVersion, best.latestVersion) < 0) best = p;
   }
-  return null;
+  if (best) return best;
+  return pool.reduce((hi, p) => (compareVersions(p.latestVersion, hi.latestVersion) > 0 ? p : hi));
 }
 
 const loadComplianceBtn = document.getElementById("loadComplianceBtn");
@@ -563,6 +641,7 @@ async function loadComplianceReport() {
   complianceStatus.textContent = "Loading Patch My PC catalog...";
   complianceResult.innerHTML = "";
   tileTracked.textContent = tileOk.textContent = tileWarn.textContent = tileDevices.textContent = "–";
+  fallbackCache = { managedDevices: null, deviceApps: new Map() };
 
   try {
     const catalog = await loadCatalog();
@@ -577,9 +656,17 @@ async function loadComplianceReport() {
     // product it matches, so a product with several versions installed
     // across the estate becomes a single row instead of one row per version.
     const productRows = new Map(); // productKey -> row
+    // Many detected apps share a display name (one entry per version), so
+    // cache the pattern scan per name.
+    const candidatesByName = new Map();
 
     detectedApps.forEach((d) => {
-      const product = matchCatalogProduct(d.displayName, catalog);
+      let candidates = candidatesByName.get(d.displayName);
+      if (!candidates) {
+        candidates = matchCatalogProducts(d.displayName, catalog);
+        candidatesByName.set(d.displayName, candidates);
+      }
+      const product = pickProductForVersion(candidates, d.version);
       if (!product) return; // not a Patch My PC supported product — skip
 
       let row = productRows.get(product.id);
@@ -613,23 +700,20 @@ async function loadComplianceReport() {
       row.deviceCount = row.versions.reduce((sum, v) => sum + v.deviceCount, 0);
       row.detectedName = [...row.detectedNames].join(", ");
 
-      if (row.latestVersion === "–") {
+      // Installs with an unknown version can't be judged either way, so they
+      // neither make the row "Update needed" nor count toward the tiles.
+      const states = row.versions.map((v) => versionState(v.version, row.latestVersion));
+      if (states.every((s) => s === "unknown")) {
         row.status = "unmanaged";
-        rows.push(row);
-        return;
-      }
-
-      const isUpToDate = row.versions.every(
-        (v) => isVersionUpToDate(v.version, row.latestVersion)
-      );
-      row.status = isUpToDate ? "ok" : "warn";
-      if (isUpToDate) {
-        okCount++;
-      } else {
+      } else if (states.includes("warn")) {
+        row.status = "warn";
         warnCount++;
         devicesNeedingUpdate += row.versions
-          .filter((v) => compareVersions(v.version.trim(), row.latestVersion.trim()) < 0)
+          .filter((v, i) => states[i] === "warn")
           .reduce((sum, v) => sum + v.deviceCount, 0);
+      } else {
+        row.status = "ok";
+        okCount++;
       }
       rows.push(row);
     });
@@ -685,15 +769,14 @@ function renderComplianceTable(rows) {
       ? `<span class="muted" title="${escapeHtml(r.versions.map((v) => `${v.version} (${v.deviceCount})`).join(', '))}">Multiple versions</span>`
       : (() => {
           const v = r.versions[0];
-          const isLatest = isVersionUpToDate(v.version, r.latestVersion);
-          const chipClass = r.latestVersion === "–" ? "unknown" : (isLatest ? "ok" : "warn");
+          const chipClass = versionState(v.version, r.latestVersion);
           return `<span class="version-chip ${chipClass}">${escapeHtml(v.version)}</span>`;
         })();
 
     // Carries every (detectedAppId, version) pair for this product so the
     // device list can be fetched per version and annotated accordingly.
     const versionsPayload = encodeURIComponent(JSON.stringify(
-      r.versions.map((v) => ({ id: v.detectedAppId, displayName: v.displayName, version: v.version }))
+      r.versions.map((v) => ({ id: v.detectedAppId, displayName: v.displayName, version: v.version, deviceCount: v.deviceCount }))
     ));
 
     html += `<tr class="app-row clickable" data-versions="${versionsPayload}" data-latest-version="${escapeHtml(r.latestVersion)}" data-row="${idx}">
@@ -750,16 +833,16 @@ async function getDevicesForDetectedAppVersion(versionEntry) {
   // Some detected apps can report a non-zero deviceCount even when the direct
   // detectedApp/{id}/managedDevices relationship is empty. In that case, walk
   // each managed device's own detectedApps collection and match by app name.
-  const managedDevices = await graphGetAll(
-    "https://graph.microsoft.com/v1.0/deviceManagement/managedDevices?$select=id,deviceName,userPrincipalName&$top=999"
-  );
+  // This costs one Graph request per device, so skip it when there is
+  // nothing to find, and share the fetched data via fallbackCache.
+  if (versionEntry.deviceCount === 0) return [];
+
+  const managedDevices = await getManagedDevicesCached();
 
   const matches = [];
-  for (const device of managedDevices) {
+  await forEachWithConcurrency(managedDevices, FALLBACK_CONCURRENCY, async (device) => {
     try {
-      const deviceApps = await graphGetAll(
-        `https://graph.microsoft.com/v1.0/deviceManagement/managedDevices/${device.id}/detectedApps?$select=id,displayName,version,publisher&$top=999`
-      );
+      const deviceApps = await getDeviceDetectedAppsCached(device.id);
       const matchedApp = deviceApps.find((app) => {
         if (!app.displayName) return false;
 
@@ -782,9 +865,56 @@ async function getDevicesForDetectedAppVersion(versionEntry) {
     } catch (deviceErr) {
       console.warn(`Could not inspect detected apps for device ${device.id}:`, deviceErr);
     }
-  }
+  });
 
   return [...new Map(matches.map((d) => [d.id, d])).values()];
+}
+
+// Caps parallel per-device requests so the fallback doesn't trip Graph
+// throttling on large estates.
+const FALLBACK_CONCURRENCY = 6;
+
+// Per-report cache for the per-device fallback above: the managed device
+// list and each device's detectedApps are fetched at most once per report
+// load, however many products/versions fall back. Reset by
+// loadComplianceReport() so a refresh sees fresh data.
+let fallbackCache = { managedDevices: null, deviceApps: new Map() };
+
+function getManagedDevicesCached() {
+  if (!fallbackCache.managedDevices) {
+    const cache = fallbackCache;
+    cache.managedDevices = graphGetAll(
+      "https://graph.microsoft.com/v1.0/deviceManagement/managedDevices?$select=id,deviceName,userPrincipalName&$top=999"
+    ).catch((err) => {
+      cache.managedDevices = null; // don't cache failures
+      throw err;
+    });
+  }
+  return fallbackCache.managedDevices;
+}
+
+function getDeviceDetectedAppsCached(deviceId) {
+  const cache = fallbackCache.deviceApps;
+  if (!cache.has(deviceId)) {
+    cache.set(deviceId, graphGetAll(
+      `https://graph.microsoft.com/v1.0/deviceManagement/managedDevices/${deviceId}/detectedApps?$select=id,displayName,version,publisher&$top=999`
+    ).catch((err) => {
+      cache.delete(deviceId); // don't cache failures
+      throw err;
+    }));
+  }
+  return cache.get(deviceId);
+}
+
+// Runs fn over items with at most `limit` calls in flight at once.
+async function forEachWithConcurrency(items, limit, fn) {
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      await fn(items[next++]);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
 }
 
 async function toggleDeviceList(tr) {
@@ -816,8 +946,7 @@ async function toggleDeviceList(tr) {
         <div class="device-list-header">Devices with this product installed (${devices.length})</div>
         <ul class="device-items">
           ${devices.map((d, i) => {
-            const isLatest = isVersionUpToDate(d.version, latestVersion);
-            const versionBadgeClass = latestVersion === "–" ? "unknown" : (isLatest ? "ok" : "warn");
+            const versionBadgeClass = versionState(d.version, latestVersion);
             return `
             <li class="device-item" data-device-idx="${idx}-${i}">
               <button type="button" class="device-name-btn" data-device-id="${escapeHtml(d.id)}" aria-expanded="false">
@@ -988,7 +1117,8 @@ function formatBytes(bytes) {
    ========================================================================= */
 const tabs = [
   { btn: document.getElementById("tabBtnCompliance"), panel: document.getElementById("tabPanelCompliance") },
-  { btn: document.getElementById("tabBtnApplications"), panel: document.getElementById("tabPanelApplications") }
+  { btn: document.getElementById("tabBtnApplications"), panel: document.getElementById("tabPanelApplications") },
+  { btn: document.getElementById("tabBtnCatalog"), panel: document.getElementById("tabPanelCatalog") }
 ];
 tabs.forEach(({ btn, panel }) => {
   btn.addEventListener("click", () => {
@@ -1113,6 +1243,96 @@ function renderApplicationsTable() {
 
   html += "</tbody></table>";
   appsResult.innerHTML = html;
+}
+
+/* =========================================================================
+   7. PATCH MY PC CATALOG TAB
+   -------------------------------------------------------------------------
+   Lists every product in patchmypc-catalog.json (the same file the
+   compliance report uses, see loadCatalog()) with its latest version,
+   grouped by publisher (the catalog's `vendor` field). Needs no Graph
+   call, so it loads the first time the tab is opened.
+   ========================================================================= */
+const catalogSearch = document.getElementById("catalogSearch");
+const catalogExpandBtn = document.getElementById("catalogExpandBtn");
+const catalogStatus = document.getElementById("catalogStatus");
+const catalogResult = document.getElementById("catalogResult");
+
+let catalogGroups = null; // [{ vendor, products: [...] }], sorted
+
+document.getElementById("tabBtnCatalog").addEventListener("click", loadCatalogTab);
+catalogSearch.addEventListener("input", renderCatalogGroups);
+catalogExpandBtn.addEventListener("click", () => {
+  const groups = catalogResult.querySelectorAll("details.vendor-group");
+  const open = [...groups].some((d) => !d.open);
+  groups.forEach((d) => { d.open = open; });
+  catalogExpandBtn.textContent = open ? "Collapse all" : "Expand all";
+});
+
+async function loadCatalogTab() {
+  if (catalogGroups) return;
+  catalogStatus.textContent = "Loading Patch My PC catalog...";
+  try {
+    const catalog = await loadCatalog();
+    const byVendor = new Map();
+    catalog.forEach((p) => {
+      const vendor = p.vendor || "(unknown publisher)";
+      if (!byVendor.has(vendor)) byVendor.set(vendor, []);
+      byVendor.get(vendor).push(p);
+    });
+    catalogGroups = [...byVendor.entries()]
+      .map(([vendor, products]) => ({
+        vendor,
+        products: products.sort((a, b) => a.name.localeCompare(b.name))
+      }))
+      .sort((a, b) => a.vendor.localeCompare(b.vendor));
+    renderCatalogGroups();
+  } catch (err) {
+    console.error(err);
+    catalogStatus.innerHTML = `<span class="error">Failed to load catalog: ${escapeHtml(err.message)}</span>`;
+  }
+}
+
+// A search term matching the publisher shows all its products; otherwise
+// only products whose name matches are shown. Groups are opened while
+// filtering so matches are visible without extra clicks.
+function renderCatalogGroups() {
+  if (!catalogGroups) return;
+  const term = catalogSearch.value.trim().toLowerCase();
+  const groups = catalogGroups
+    .map((g) => ({
+      vendor: g.vendor,
+      products: !term || g.vendor.toLowerCase().includes(term)
+        ? g.products
+        : g.products.filter((p) => p.name.toLowerCase().includes(term))
+    }))
+    .filter((g) => g.products.length > 0);
+
+  const productCount = groups.reduce((sum, g) => sum + g.products.length, 0);
+  const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+  catalogStatus.textContent = `${plural(productCount, "application")} from ${plural(groups.length, "publisher")}` +
+    (term ? ` matching "${catalogSearch.value.trim()}".` : ".");
+  catalogExpandBtn.textContent = term ? "Collapse all" : "Expand all";
+
+  if (groups.length === 0) {
+    catalogResult.innerHTML = "<p class='muted' style='padding:16px'>No applications match the current filter.</p>";
+    return;
+  }
+
+  catalogResult.innerHTML = groups.map((g) => `
+    <details class="vendor-group"${term ? " open" : ""}>
+      <summary>${escapeHtml(g.vendor)} <span class="vendor-count">${g.products.length}</span></summary>
+      <table>
+        <thead><tr><th>Application</th><th>Latest Version</th><th>Released</th></tr></thead>
+        <tbody>
+          ${g.products.map((p) => `<tr>
+            <td>${escapeHtml(p.name)}</td>
+            <td>${p.latestVersion ? escapeHtml(p.latestVersion) : '<span class="muted">–</span>'}</td>
+            <td>${formatReleaseDate(p.releaseDate)}</td>
+          </tr>`).join("")}
+        </tbody>
+      </table>
+    </details>`).join("");
 }
 </script>
 </body>

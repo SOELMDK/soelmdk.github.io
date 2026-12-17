@@ -26,9 +26,12 @@
   likeToRegex/matchesLike/matchCatalogProduct — keep both in sync).
 
   PatchMyPC.xml is now used ONLY to look up a "latest version" per product,
-  by matching each WSUS package's parsed <sdp:Title> name against the same
-  Include/Exclude LIKE patterns used for detection (no applicability-rule
-  parsing needed at all anymore).
+  by matching each WSUS package's full <sdp:Title> against the product's
+  <Include>/<Exclude> LIKE patterns, which target Patch My PC's package
+  titles (SQLSearchInclude/SQLSearchExclude target installed DisplayNames
+  instead, and are only used for detection). Version and release date
+  always come from the same matching package. No applicability-rule
+  parsing is needed at all anymore.
 
   NOTE: api.patchmypc.com does not send CORS headers, so the browser can't
   fetch SupportedProducts.xml directly — that's why this pre-processing
@@ -97,45 +100,14 @@ function Compare-Versions([string]$A, [string]$B) {
   return 0
 }
 
-# Splits a title like "Microsoft OneDrive 26.113.0614.0004 (x64)" into just
-# the product name (version/suffix are dropped — we only need the name here
-# to match it against SupportedProducts.xml's Include/Exclude patterns).
-# Mirrors parseTitle() in intune-signin.html.
-function Parse-TitleName([string]$Title) {
-  $s = $Title -replace '\s*\([^)]*\)\s*$', ''
-  $s = $s -replace '\s+Rev\d+$', ''
-  $tokens = $s -split '\s+'
-  for ($i = $tokens.Count - 1; $i -ge 0; $i--) {
-    if ($tokens[$i] -match '^\d+(\.\d+){1,4}$') {
-      $nameTokens = if ($i -gt 0) { $tokens[0..($i - 1)] } else { @() }
-      if ($nameTokens.Count -gt 0 -and $nameTokens[-1] -match '^latest$') {
-        $nameTokens = if ($nameTokens.Count -gt 1) { $nameTokens[0..($nameTokens.Count - 2)] } else { @() }
-      }
-      return ($nameTokens -join " ").Trim()
-    }
-  }
-  return $s.Trim()
-}
+# Pulls the version out of a WSUS package title like
+# "Microsoft OneDrive 26.113.0614.0004 (x64)" -> "26.113.0614.0004".
 function Parse-TitleVersion([string]$Title) {
   $s = $Title -replace '\s*\([^)]*\)\s*$', ''
   $s = $s -replace '\s+Rev\d+$', ''
   $tokens = $s -split '\s+'
   for ($i = $tokens.Count - 1; $i -ge 0; $i--) {
     if ($tokens[$i] -match '^\d+(\.\d+){1,4}$') { return $tokens[$i] }
-  }
-  return $null
-}
-
-# Pulls an x86/x64/x32/arm64 token out of a trailing "(...)" suffix, e.g.
-# "(EXE-x64)" -> "x64", "(64-bit x64)" -> "x64". Used as a fallback join
-# key between PatchMyPC.xml's WSUS package titles and SupportedProducts.
-# xml's product names, since both commonly (but not always — see
-# Include/SQLSearchInclude, which target the real installed DisplayName
-# text instead) use this short "(...arch...)" suffix convention.
-function Get-ArchSuffix([string]$Title) {
-  if ($Title -notmatch '\(([^)]*)\)\s*$') { return $null }
-  foreach ($token in ($Matches[1] -split '[^A-Za-z0-9]+')) {
-    if ($token -match '^(x86|x64|x32|arm64)$') { return $token.ToLowerInvariant() }
   }
   return $null
 }
@@ -152,20 +124,18 @@ function Convert-LikeToRegex([string]$Pattern) {
 Write-Host "Loading $InputPath ..."
 [xml]$wsusXml = Get-Content $InputPath -Raw
 $titleNodes = Get-ByLocalName $wsusXml "Title"
-Write-Host "Found $($titleNodes.Count) WSUS package titles. Parsing names/versions..."
+Write-Host "Found $($titleNodes.Count) WSUS package titles. Parsing versions..."
 
-# name -> highest version seen for that parsed name (deduped so the
-# per-product version scan below doesn't repeat work for identical names).
-# Also keyed by (name, arch) for the fallback matching pass below.
-$wsusVersionsByName = [ordered]@{}
-$wsusVersionsByNameArch = [ordered]@{}
+# One entry per WSUS package, keeping the full title (including its
+# "(EXE-x64)"-style variant suffix) so each product's title patterns below
+# can tell variants apart, and the version + CreationDate of that same
+# package so they always belong together.
+$packages = [System.Collections.Generic.List[object]]::new()
 foreach ($titleEl in $titleNodes) {
   $title = $titleEl.InnerText.Trim()
   if (-not $title) { continue }
-  $name = Parse-TitleName $title
-  if (-not $name) { continue }
   $version = Parse-TitleVersion $title
-  $arch = Get-ArchSuffix $title
+  if (-not $version) { continue }
 
   # CreationDate lives on the ancestor package's <Properties> element —
   # this is when Patch My PC published this specific package/version,
@@ -174,24 +144,27 @@ foreach ($titleEl in $titleNodes) {
   $props = $pkg.SelectSingleNode("*[local-name()='Properties']")
   $releaseDate = if ($props -and $props.CreationDate) { $props.CreationDate } else { $null }
 
-  $key = $name.ToLowerInvariant()
-  if (-not $wsusVersionsByName.Contains($key)) {
-    $wsusVersionsByName[$key] = [PSCustomObject]@{ Name = $name; Version = $version; ReleaseDate = $releaseDate }
-  } elseif ((Compare-Versions $version $wsusVersionsByName[$key].Version) -gt 0) {
-    $wsusVersionsByName[$key].Version = $version
-    $wsusVersionsByName[$key].ReleaseDate = $releaseDate
-  }
-
-  $archKey = "$key|$arch"
-  if (-not $wsusVersionsByNameArch.Contains($archKey)) {
-    $wsusVersionsByNameArch[$archKey] = [PSCustomObject]@{ Version = $version; ReleaseDate = $releaseDate }
-  } elseif ((Compare-Versions $version $wsusVersionsByNameArch[$archKey].Version) -gt 0) {
-    $wsusVersionsByNameArch[$archKey].Version = $version
-    $wsusVersionsByNameArch[$archKey].ReleaseDate = $releaseDate
-  }
+  $packages.Add([PSCustomObject]@{ Title = $title; Version = $version; ReleaseDate = $releaseDate })
 }
-$wsusEntries = $wsusVersionsByName.Values
-Write-Host "Found $($wsusEntries.Count) unique WSUS package names."
+Write-Host "Found $($packages.Count) WSUS packages with a parseable version."
+
+# Buckets packages by the first 3 characters of their title (lower-cased),
+# so each product only tests its title regex against packages that can
+# share its pattern's literal prefix instead of every package.
+$PrefixLength = 3
+$packagesByPrefix = @{}
+foreach ($p in $packages) {
+  if ($p.Title.Length -lt $PrefixLength) { continue }
+  $key = $p.Title.Substring(0, $PrefixLength).ToLowerInvariant()
+  if (-not $packagesByPrefix.ContainsKey($key)) { $packagesByPrefix[$key] = [System.Collections.Generic.List[object]]::new() }
+  $packagesByPrefix[$key].Add($p)
+}
+function Get-CandidatePackages([string]$Pattern) {
+  $literal = ($Pattern.Trim() -split '[%_]', 2)[0]
+  if ($literal.Length -lt $PrefixLength) { return $packages }
+  $bucket = $packagesByPrefix[$literal.Substring(0, $PrefixLength).ToLowerInvariant()]
+  if ($bucket) { return $bucket } else { return @() }
+}
 
 Write-Host "Loading $SupportedProductsPath ..."
 [xml]$spXml = Get-Content $SupportedProductsPath -Raw
@@ -219,71 +192,40 @@ foreach ($vendor in $spXml.SupportedProducts.Vendor) {
         excludes      = @($excludes)
         latestVersion = $null
         releaseDate   = $null
+        # <Include>/<Exclude> are LIKE patterns over Patch My PC's own
+        # package titles (e.g. "Google Chrome%x64%" excluding "%EXE%"
+        # matches "Google Chrome 153.0.8010.53 (x64)"), unlike
+        # SQLSearchInclude/SQLSearchExclude, which target the installed
+        # app's DisplayName. Used only for the version lookup below.
+        titleInclude  = if ($product.Include) { $product.Include.Trim() } else { $null }
+        titleExclude  = if ($product.Exclude) { $product.Exclude.Trim() } else { $null }
       })
   }
 }
 Write-Host "Found $($catalog.Count) supported products (after skipping ProductSplit parents / products with no SQLSearchInclude)."
 
-Write-Host "Matching WSUS package names against each product's Include/Exclude patterns for version info..."
+Write-Host "Matching WSUS package titles against each product's <Include>/<Exclude> title patterns for version info..."
 $matchedCount = 0
 foreach ($product in $catalog) {
-  $includeRx = Convert-LikeToRegex $product.include
-  $excludeRxs = $product.excludes | ForEach-Object { Convert-LikeToRegex $_ }
+  if (-not $product.titleInclude) { continue }
+  $includeRx = Convert-LikeToRegex $product.titleInclude
+  $excludeRx = if ($product.titleExclude) { Convert-LikeToRegex $product.titleExclude } else { $null }
 
-  $latest = $null
-  $latestReleaseDate = $null
-  foreach ($entry in $wsusEntries) {
-    if (-not $includeRx.IsMatch($entry.Name)) { continue }
-    $excluded = $false
-    foreach ($rx in $excludeRxs) {
-      if ($rx.IsMatch($entry.Name)) { $excluded = $true; break }
-    }
-    if ($excluded) { continue }
-    if ((Compare-Versions $entry.Version $latest) -gt 0) {
-      $latest = $entry.Version
-      $latestReleaseDate = $entry.ReleaseDate
-    }
+  $best = $null
+  foreach ($p in (Get-CandidatePackages $product.titleInclude)) {
+    if (-not $includeRx.IsMatch($p.Title)) { continue }
+    if ($excludeRx -and $excludeRx.IsMatch($p.Title)) { continue }
+    if (-not $best -or (Compare-Versions $p.Version $best.Version) -gt 0) { $best = $p }
   }
-  if ($latest) {
-    $product.latestVersion = $latest
-    $product.releaseDate = $latestReleaseDate
+  if ($best) {
+    $product.latestVersion = $best.Version
+    $product.releaseDate = $best.ReleaseDate
     $matchedCount++
   }
 }
-Write-Host "Found a latest version for $matchedCount of $($catalog.Count) products via Include/Exclude pattern matching."
+Write-Host "Found a latest version for $matchedCount of $($catalog.Count) products."
 
-# Fallback pass: Include/SQLSearchInclude patterns target the real
-# installed-app DisplayName text (e.g. "Notepad++ (64-bit x64)"), which
-# for many products differs from PatchMyPC.xml's WSUS package title
-# suffix convention (e.g. "Notepad++ 8.9.7.0 (x64)") — so the pass above
-# can miss arch-specific products. As a fallback, also try matching by
-# the product's own Name (stripped of its trailing "(...)" suffix) plus
-# that suffix's arch token, since both feeds commonly (not always) use
-# the same short "(...arch...)" suffix convention for that.
-$fallbackMatchedCount = 0
-foreach ($product in $catalog) {
-  if ($product.latestVersion) { continue }
-  $baseName = Parse-TitleName $product.name
-  if (-not $baseName) { continue }
-  $arch = Get-ArchSuffix $product.name
-  $key = $baseName.ToLowerInvariant()
-
-  $entry = $wsusVersionsByNameArch["$key|$arch"]
-  if (-not $entry -and $arch) {
-    # No exact arch-specific WSUS entry — try the arch-less bucket too,
-    # in case this product isn't actually split by architecture upstream.
-    $entry = $wsusVersionsByNameArch["$key|"]
-  }
-  if ($entry -and $entry.Version) {
-    $product.latestVersion = $entry.Version
-    $product.releaseDate = $entry.ReleaseDate
-    $fallbackMatchedCount++
-  }
-}
-Write-Host "Found a latest version for $fallbackMatchedCount more products via the name/arch fallback ($($matchedCount + $fallbackMatchedCount) of $($catalog.Count) total)."
-
-# Drop the helper-only fields before serializing (none currently, but keep
-# this here in case future fields need excluding).
+# Drop the helper-only fields (titleInclude/titleExclude) before serializing.
 $output = $catalog | ForEach-Object {
   [PSCustomObject]@{
     id            = $_.id
